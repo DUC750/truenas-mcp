@@ -2291,10 +2291,14 @@ func handleQuerySnapshots(client *truenas.Client, args map[string]interface{}) (
 		filters = append(filters, []interface{}{"pool", "=", pool})
 	}
 
-	// Options parameter (required by API even if empty)
-	options := map[string]interface{}{}
+	// Options parameter. "extra.holds" is required: zfs.snapshot.query omits the
+	// holds field by default, and both simplifySnapshot() and the holds_only
+	// filter below depend on it.
+	options := map[string]interface{}{
+		"extra": map[string]interface{}{"holds": true},
+	}
 
-	result, err := client.Call("pool.snapshot.query", filters, options)
+	result, err := client.Call("zfs.snapshot.query", filters, options)
 	if err != nil {
 		return "", err
 	}
