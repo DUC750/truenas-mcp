@@ -2281,24 +2281,74 @@ func handleQueryShares(client *truenas.Client, args map[string]interface{}) (str
 	return string(formatted), nil
 }
 
-func handleQuerySnapshots(client *truenas.Client, args map[string]interface{}) (string, error) {
-	// Build query filters - initialize as empty array, not nil (API expects [] not null)
-	filters := []interface{}{}
-	if dataset, ok := args["dataset"].(string); ok && dataset != "" {
-		filters = append(filters, []interface{}{"dataset", "=", dataset})
-	}
-	if pool, ok := args["pool"].(string); ok && pool != "" {
-		filters = append(filters, []interface{}{"pool", "=", pool})
+// isMethodNotFound reports whether err is the middleware's ENOMETHOD error,
+// i.e. the endpoint does not exist on this TrueNAS version. The middleware
+// returns it with an empty message and code 0, so the class name carried in
+// the trace is the reliable marker.
+func isMethodNotFound(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "ENOMETHOD")
+}
+
+// querySnapshotsCompat queries ZFS snapshots across TrueNAS API generations.
+//
+// The snapshot endpoint changed twice:
+//
+//	pool.snapshot.query          removed from the middleware (fails ENOMETHOD)
+//	zfs.snapshot.query           TrueNAS 25.04 and earlier: query-filters plus
+//	                             query-options; holds must be requested via
+//	                             extra.holds, otherwise the field is absent
+//	zfs.resource.snapshot.query  TrueNAS 25.10+ (API v27): a single options
+//	                             object with paths/recursive/get_holds
+//
+// The newer endpoint is tried first and we fall back on ENOMETHOD. That costs
+// one extra round-trip on older systems, which is acceptable for a
+// user-initiated tool call and keeps the client stateless (no version probing,
+// no cached capability flag).
+//
+// Both generations return snapshot_name, dataset, pool, createtxg and holds,
+// so simplifySnapshot() works unchanged for either.
+func querySnapshotsCompat(client *truenas.Client, dataset, pool string) (json.RawMessage, error) {
+	// --- TrueNAS 25.10+ (API v27) ---
+	modern := map[string]interface{}{"get_holds": true}
+	// dataset wins when both are given: it is the more specific filter, and a
+	// dataset belongs to exactly one pool.
+	if dataset != "" {
+		modern["paths"] = []interface{}{dataset}
+	} else if pool != "" {
+		// A pool is its own root dataset; recurse to cover child datasets.
+		modern["paths"] = []interface{}{pool}
+		modern["recursive"] = true
 	}
 
-	// Options parameter. "extra.holds" is required: zfs.snapshot.query omits the
-	// holds field by default, and both simplifySnapshot() and the holds_only
-	// filter below depend on it.
+	result, err := client.Call("zfs.resource.snapshot.query", modern)
+	if err == nil {
+		return result, nil
+	}
+	if !isMethodNotFound(err) {
+		return nil, err
+	}
+
+	// --- TrueNAS 25.04 and earlier ---
+	// Filters initialised as an empty array, not nil (API expects [] not null).
+	filters := []interface{}{}
+	if dataset != "" {
+		filters = append(filters, []interface{}{"dataset", "=", dataset})
+	}
+	if pool != "" {
+		filters = append(filters, []interface{}{"pool", "=", pool})
+	}
 	options := map[string]interface{}{
 		"extra": map[string]interface{}{"holds": true},
 	}
 
-	result, err := client.Call("zfs.snapshot.query", filters, options)
+	return client.Call("zfs.snapshot.query", filters, options)
+}
+
+func handleQuerySnapshots(client *truenas.Client, args map[string]interface{}) (string, error) {
+	dataset, _ := args["dataset"].(string)
+	pool, _ := args["pool"].(string)
+
+	result, err := querySnapshotsCompat(client, dataset, pool)
 	if err != nil {
 		return "", err
 	}
